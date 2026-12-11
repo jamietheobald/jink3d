@@ -218,6 +218,12 @@ ChArUco calibration can use partial target views because each detected ChArUco c
 
 Specify the number of physical board squares shown in the preview and the square size. Jink3D automatically subtracts one from each dimension to obtain the internal-corner counts expected by OpenCV.
 
+Each camera uses its own successful detections for intrinsics. Stereo calibration uses only frames where both cameras found the board. Misses in shadowed or steeply angled views are expected. At least three different shared frames are needed. Check the console for the attempted, detected, shared, and used counts and the stereo RMS in pixels.
+
+**Test** checks the current frame. Both **Test** and the calibration run honor **Use adjusted brightness levels**. Adjust the histogram levels separately in each camera to bring out shadow detail. With the option disabled or the levels unavailable, detection uses raw grayscale.
+
+Jink warns if shared board centers span less than 10% of both image dimensions, or if the smallest apparent board size exceeds 90% of the largest in either camera. Size is the square root of the area enclosed by the detected inner corners. These warnings leave the calibration available. Inspect the successful views for varied tilts as well as positions and distances.
+
 A plain checkerboard has no individually labeled corners. Both cameras can sometimes detect every corner but return them in incompatible orders. When that happens, triangulated target points may form a line or depth-stretched pattern instead of a plane. Inspect calibration frames in the 3D view and reject frames whose reconstructed checkerboard is not planar and correctly oriented.
 
 ### Circle-grid calibration
@@ -348,7 +354,7 @@ Orientation files contain the 3 × 3 gravity-alignment rotation matrix. Suggeste
 - **File → Export 3D data as CSV**
 - **File → Export 3D data as CSV as...**
 
-The native 3D array is organized as markers × coordinates × frames. The NumPy export preserves that structure. The CSV pathway should be treated as provisional because CSV is inherently two-dimensional and the current internal data are three-dimensional.
+The native 3D array is organized as markers × coordinates × frames. The NumPy export preserves that structure. CSV exports one row per video frame in calibration units. The zero-based `frame` column is followed by `marker1_x,marker1_y,marker1_z` and the same three columns for each subsequent marker. Values, including NaNs and Jink’s zero-filled samples, are preserved.
 
 ## Recommended workflow
 

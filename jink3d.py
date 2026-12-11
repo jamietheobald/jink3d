@@ -10,6 +10,7 @@ import numpy as np
 import cv2 as cv
 import os
 import sys
+import tempfile
 import pandas as pd
 
 import pyqtgraph as pg
@@ -65,6 +66,23 @@ def _opencv_image_points(points, name='image points'):
             f'{name} must have shape (N, 2) or (N, 1, 2); got {original_shape}'
         )
     return np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def _checkerboard_coverage(views, width, height, camera):
+    """Flag small center or scale changes among the views available to stereo."""
+    points = [corners.reshape(-1, 2) for corners in views]
+    centers = [p.mean(axis=0) for p in points]
+    dx, dy = np.ptp(centers, axis=0) / [width, height]
+    # Square root of projected hull area measures linear size independent of roll.
+    sizes = [np.sqrt(cv.contourArea(cv.convexHull(p))) for p in points]
+    warnings = []
+    if max(dx, dy) < 0.1:
+        warnings.append(f'Warning: camera {camera} shared board centers span only '
+                        f'{dx:.1%} of image width and {dy:.1%} of height.')
+    if max(sizes) > 0 and min(sizes) / max(sizes) > 0.9:
+        warnings.append(f'Warning: camera {camera} shared boards have nearly the same '
+                        'apparent size (smallest exceeds 90% of largest).')
+    return warnings
 
 
 def _opencv_corner_ids(ids, name='corner IDs'):
@@ -635,6 +653,11 @@ class TDframe():
 
         self.nmarkers.hide()
 
+    def _scene_points(self, camera_points):
+        """Map camera (right, down, forward) to scene (right, forward, up), then orient."""
+        rmap = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
+        return self.pbrot @ rmap @ camera_points
+
     def update_data(self, marker_ind):
         '''Recalculate all the 3d data for a marker, from the Imframes, then
         adjust the plumbline direction to downwards.
@@ -677,14 +700,7 @@ class TDframe():
             st_pts /= st_pts[-1]
             self.st = st_pts
 
-            # swap y and z so z is up, y is dist from camera
-            # and homogenous 4 to euclidian 3
-            rmap = np.array([[1, 0, 0, 0],
-                             [0, 0, 1, 0],
-                             [0, -1, 0, 0]])
-
-            # adjust downwards to plumbline
-            st_pts = self.pbrot @ rmap @ st_pts
+            st_pts = self._scene_points(st_pts[:3])
 
             self.st_pts = st_pts
 
@@ -845,11 +861,7 @@ class TDframe():
                 # divide out for homogenous coordinates
                 h_pts[:3] /= h_pts[3]
 
-                rmap = np.array([[1, 0, 0, 0],
-                                 [0, 0, 1, 0],
-                                 [0, -1, 0, 0]])
-
-                h_pts = rmap @ h_pts
+                h_pts = self._scene_points(h_pts[:3])
 
                 self.h_pts = h_pts
                 self.nmarkers.setData(pos=h_pts.T)
@@ -868,7 +880,7 @@ class TDframe():
         '''
         # print('set camera markers')
         rr = -np.dot(self.R.T, self.T[:, 0])
-        self.c2.setData(pos=(rr[0], -rr[2], rr[1]))
+        self.c2.setData(pos=self._scene_points(rr))
         self.c2.setVisible(True)
 
     def get_calibration(self):
@@ -891,7 +903,6 @@ class TDframe():
         for ind in ind_lists[0]:
             if all([ind_list.count(ind) for ind_list in ind_lists]):
                 self.cal_inds.append(int(ind))
-        print(self.cal_inds)
 
         # append the board and image corner locations
         retained_frames = []
@@ -998,21 +1009,15 @@ class TDframe():
         target = np.array([0., 0., -1.])
         dot = np.clip(np.dot(uvec, target), -1., 1.)
 
-        # Already aligned with down.
-        if np.isclose(dot, 1.):
-            return np.eye(3)
-
-        # Exactly opposite down: rotate 180 degrees around any perpendicular axis.
-        if np.isclose(dot, -1.):
-            axis = np.cross(uvec, np.array([1., 0., 0.]))
-            if np.linalg.norm(axis) == 0:
-                axis = np.cross(uvec, np.array([0., 1., 0.]))
-            axis = axis / np.linalg.norm(axis)
-            angle = np.pi
-        else:
-            axis = np.cross(uvec, target)
-            axis = axis / np.linalg.norm(axis)
-            angle = np.arccos(dot)
+        axis = np.cross(uvec, target)
+        sine = np.linalg.norm(axis)
+        if sine <= np.finfo(float).eps:
+            if dot > 0:
+                return np.eye(3)
+            # At the antipode a half-turn around Y keeps the frame right-handed.
+            return np.diag([-1., 1., -1.])
+        axis /= sine
+        angle = np.arctan2(sine, dot)
 
         K = np.array([[0, -axis[2], axis[1]],
                       [axis[2], 0, -axis[0]],
@@ -1099,33 +1104,33 @@ class TDframe():
         '''Use markers 1 and 2 to calculate a plumbline matrix.
 
         '''
-        # find the frame indexes with markers 1 and 2, in both l and r views
-        l1_inds = self.ims[0].data[0, -1] == 1
-        l2_inds = self.ims[0].data[1, -1] == 1
-        r1_inds = self.ims[1].data[0, -1] == 1
-        r2_inds = self.ims[1].data[1, -1] == 1
-        inds = np.where(l1_inds & l2_inds & r1_inds & r2_inds)[0]
+        if not self.got_cal:
+            raise ValueError('Need camera geometry before plumbline orientation')
+        marked = [np.flatnonzero((im.data[0, -1] == 1) & (im.data[1, -1] == 1))
+                  for im in self.ims]
+        inds = np.intersect1d(*marked)
+        if not inds.size:
+            raise ValueError('Mark both endpoints in both cameras on at least one frame')
 
-        if len(inds) > 0:
-
-            previous_rotation = self.pbrot.copy()
-
-            m1 = self.data[0, :, inds].mean(0)
-            m2 = self.data[1, :, inds].mean(0)
-
-            # plumbline is the vector pointing toward the true down
-            self.pb = m2 - m1
-
-            correction = self._rotation_from_vector_to_down(self.pb)
-            self.pbrot = correction @ previous_rotation
-
-            self.got_pb = True
-            for marker_ind in range(self.num_markers):
-                self.update_data(marker_ind)
-            return 'found new plumbline'
-
-        else:
-            return "couldn't find plumbline---use marker 1 and 2 in at least one pair of frames"
+        # Measure fresh endpoints in the currently oriented scene.
+        for marker in (0, 1):
+            self.update_data(marker)
+        vectors = self.data[1, :, inds] - self.data[0, :, inds]
+        finite = np.isfinite(vectors).all(axis=1)
+        inds = inds[finite]
+        if not inds.size:
+            raise ValueError('No finite reconstructed plumbline endpoints')
+        self.pb = vectors[finite].mean(axis=0)
+        correction = self._rotation_from_vector_to_down(self.pb)
+        self.pbrot = correction @ self.pbrot
+        self.got_pb = True
+        for marker in range(self.num_markers):
+            self.update_data(marker)
+        after = (self.data[1, :, inds] - self.data[0, :, inds]).mean(axis=0)
+        return (f'frames used: {inds.size}\nmarker 1: top, marker 2: bottom\n'
+                f'measured down vector before rotation: {self.pb}\n'
+                f'down vector after rotation: {after}\n'
+                f'marker 2 z minus marker 1 z: {after[2]:.8g}')
 
 
 ###############
@@ -1497,7 +1502,6 @@ class Imframe():
             im_found, im = self.cap.read()
 
             if not im_found or im is None:
-                print(f"{ind} no im found")
                 continue
 
             im = cv.cvtColor(im, cv.COLOR_BGR2GRAY)
@@ -1518,7 +1522,6 @@ class Imframe():
 
                 roi = detection_image[y_min:y_max, x_min:x_max]
                 if roi.size == 0:
-                    print(f"{ind} empty ROI")
                     continue
             else:
                 roi = detection_image
@@ -1536,8 +1539,6 @@ class Imframe():
                 self.image_corners.append(corners)
                 self.board_corners.append(board_pts.copy())
                 self.cal_inds.append(int(ind))
-            else:
-                print(f"{ind} no corners found")
 
         # Need enough successful detections before calibrating
         if len(self.image_corners) < 3:
@@ -4798,7 +4799,6 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
         # Default: use frames marked with marker 1 in either image. If there
         # are no marked frames, fall back to evenly spaced frames.
         inds = np.where(np.logical_or(*[im.data[0, -1] for im in self.ims]))[0]
-        print(f'{inds=}')
         if len(inds) == 0:
             num = max(1, int(settings.get('num_frames', 20)))
             inds = np.linspace(0, max_frame, num, dtype=int)
@@ -4817,47 +4817,45 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
             inner_x = self.cal_rows
             inner_y = self.cal_cols
             side_len = self.cal_side
-            inds = np.where(np.logical_or(*[im.data[0, -1] for im in self.ims]))[0]
-            print(f'{inds=}')
-            if len(inds) == 0:
-                num = 20
-                inds = np.linspace(0, self.num_frames - 1, num, dtype='int')
-                print('no inds marked')
         else:
             inner_x = max(1, int(settings['squares_x']) - 1)
             inner_y = max(1, int(settings['squares_y']) - 1)
             side_len = float(settings['square_len'])
-            inds = self._calibration_frame_indices(settings)
-
-        print(f'{inds=}\n')
+        inds = np.unique(self._calibration_frame_indices(settings or {}))
+        options = settings or {}
+        summary = [f'attempted frames: {len(inds)}']
         ok = []
-        for im in self.ims:
-            ok.append(
-                im.get_calibration(
-                    inds,
-                    num_rows=inner_x,
-                    num_cols=inner_y,
-                    side_len=side_len,
-                    use_roi=True if settings is None else bool(settings.get('use_roi', True)),
-                    use_display_levels=(
-                        True if settings is None
-                        else bool(settings.get('use_display_levels', True))
-                    )
-                )
-            )
-
-        if not all(ok):
-            self.console_write("Checkerboard calibration failed in one or both cameras.", "calibration")
-            return
-
-        try:
-            self.td.get_calibration()
-        except Exception as e:
-            self.console_write(f"Checkerboard stereo calibration failed: {e}", "calibration")
-            return
-
-        self.rebuild_3d()
-        self.console_write(f'frames: {self.td.cal_inds}\nroot mean squared error = {self.td.rmse}', 'calibration')
+        for camera, im in enumerate(self.ims):
+            try:
+                success = im.get_calibration(
+                    inds, num_rows=inner_x, num_cols=inner_y, side_len=side_len,
+                    use_roi=options.get('use_roi', True),
+                    use_display_levels=options.get('use_display_levels', True))
+            except (ValueError, cv.error) as error:
+                summary.append(f'Camera {camera} calibration failed: {error}')
+                success = False
+            ok.append(success)
+            summary.append(f'camera {camera} detections: {len(im.cal_inds)}')
+        shared = set(self.ims[0].cal_inds).intersection(self.ims[1].cal_inds)
+        summary.append(f'shared stereo frames: {len(shared)}')
+        used = 0
+        if all(ok):
+            try:
+                self.td.get_calibration()
+            except (ValueError, cv.error) as error:
+                summary.append(f'Stereo calibration failed: {error}')
+            else:
+                used = len(self.td.cal_inds)
+                summary.append(f'stereo RMS: {self.td.rmse:.3g} px')
+                self.rebuild_3d()
+        elif any(len(im.cal_inds) < 3 for im in self.ims):
+            summary.append('Need at least 3 detections in each camera.')
+        summary.append(f'frames used for stereo calibration: {used}')
+        for camera, im in enumerate(self.ims):
+            views = [pts for ind, pts in zip(im.cal_inds, im.image_corners) if ind in shared]
+            if len(views) >= 3:
+                summary.extend(_checkerboard_coverage(views, im.w, im.h, camera))
+        self.console_write('\n'.join(summary), 'Checkerboard calibration')
 
     def get_circle_grid(self, settings=None):
         """Search each imframe for asymmetric circle-grid calibration images,
@@ -5007,11 +5005,15 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
         direction.
 
         '''
-        result = self.td.get_plumbline()
-        if result:
-            self.console_write(result, 'orientation')
-
-        self.console_write(f'{self.td.pbrot}', 'orientation rotation')
+        try:
+            result = self.td.get_plumbline()
+        except (ValueError, cv.error) as error:
+            self.console_write(f'Plumbline orientation failed: {error}')
+            return
+        self.td.set_camera_markers()
+        self.change_frame(int(self.frame_slider.value()))
+        self.set_calibration_indicator('pb', 'Plumbline (unsaved)')
+        self.console_write(result, 'Plumbline orientation')
 
     def get_projectile_orientation(self, marker_ind=0):
         '''Orient the scene by fitting gravity from a projectile trajectory.'''
@@ -5025,6 +5027,8 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
             self.console_write(f'Thrown-object orientation failed: {e}', 'orientation')
             return
 
+        self.td.set_camera_markers()
+        self.change_frame(int(self.frame_slider.value()))
         self.console_write(result, 'orientation')
         self.console_write(f'{self.td.pbrot}', 'orientation rotation')
 
@@ -5531,24 +5535,49 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
         '''Export the 3d data into a csv file
 
         '''
-        if not self.csv_fn or self.get_csv_fn:
+        choose_path = not self.csv_fn or self.get_csv_fn
+        self.get_csv_fn = False
+        temp_path = None
+        try:
+            if len(self.ims) != 2 or not all(im.fn for im in self.ims):
+                raise ValueError('Load the stereo videos first')
+            if not self.td.got_cal:
+                raise ValueError('Camera calibration is required to reconstruct 3D data')
+            data = self.td.data
+            if data.shape != (self.num_markers, 3, self.num_frames):
+                raise ValueError(f'Unexpected reconstructed data shape {data.shape}')
+            if not any(np.isfinite(data[m, :, self.td.get_valid_inds(m)]).all(axis=1).any()
+                       for m in range(self.num_markers)):
+                raise ValueError('No frames contain reconstructed 3D marker positions')
 
-            self.get_csv_fn = False
+            coordinates = data.transpose(2, 0, 1).reshape(self.num_frames, -1)
+            table = np.column_stack((np.arange(self.num_frames), coordinates))
+            columns = ['frame'] + [f'marker{m + 1}_{axis}' for m in range(self.num_markers)
+                                   for axis in 'xyz']
+            path = self.csv_fn
+            if choose_path:
+                default = default_recording_output(self.fns[0], '3D', '.csv')
+                path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                    self, 'Save Data As', default, 'csv files (*.csv)')
+                if not path:
+                    return
+            with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(os.path.abspath(path)),
+                                             delete=False) as output:
+                temp_path = output.name
+                np.savetxt(output, table, delimiter=',', header=','.join(columns), comments='',
+                           fmt=['%d'] + ['%.17g'] * coordinates.shape[1])
+            os.replace(temp_path, path)
+        except Exception as error:
+            self.console_write(f'CSV export failed: {error}')
+            return
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
-            ddefaultname = default_recording_output(self.fns[0], '3D', '.csv')
-
-            csv_fn = str(
-                QtWidgets.QFileDialog.getSaveFileName(self, 'Save Data As', ddefaultname, 'csv files (*.csv)')[0])
-            if csv_fn:
-                self.csv_fn = csv_fn
-
-        if self.csv_fn:
-            np.savetxt(self.csv_fn, self.td.data, delimiter=',')
-
-            self.console_write(self.csv_fn, 'save marker data')
-
-        else:
-            self.console_write('no save filename')
+        self.csv_fn = path
+        self.console_write(f'{self.num_frames} frames × {self.num_markers} markers, '
+                           f'{coordinates.shape[1]} coordinate columns plus frame\n{path}',
+                           'Saved 3D CSV')
 
     def load_data(self):
         '''Loads the marker data.
@@ -5801,6 +5830,8 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
             return
 
         self.td.pbrot = data
+        if self.td.got_cal:
+            self.td.set_camera_markers()
         self.td.got_pb = True
 
         self.set_calibration_indicator('pb', fn=fn)
@@ -5936,9 +5967,10 @@ class Stereography_window(QtWidgets.QMainWindow):  # QWidget
         self.console_write(help_text, 'key commands')
 
 
-qt_app = QtWidgets.QApplication(sys.argv)
-s = Stereography_window(cal_rows=7, cal_cols=6, cal_side=11.5)
-s.run()
+if __name__ == '__main__':
+    qt_app = QtWidgets.QApplication(sys.argv)
+    s = Stereography_window(cal_rows=7, cal_cols=6, cal_side=11.5)
+    s.run()
 
 # def scale(arr, mn, mx):
 #     a = np.interp(arr, [mn, mx], [0,255])
